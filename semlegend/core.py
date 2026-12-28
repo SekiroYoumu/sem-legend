@@ -305,8 +305,9 @@ def font(size):
     return ImageFont.load_default()
 
 
-def render(analysis, settings, custom=None, manual_scale=None):
-    image, _ = load_image(analysis.path)
+def prepare_image(analysis, settings, custom=None, manual_scale=None, source=None):
+    """Process pixels independently of annotation placement and viewport size."""
+    image = source if source is not None else load_image(analysis.path)[0]
     box = crop_box(image, analysis, settings, custom)
     image = image.crop(box).convert('L')
     a = np.asarray(image, dtype=np.float32)
@@ -342,44 +343,133 @@ def render(analysis, settings, custom=None, manual_scale=None):
               'tone_black': float(lo), 'tone_white': float(hi), 'settings': asdict(settings),
               'warnings': analysis.note, 'output_size': image.size,
               'recognition': analysis.recognition}
+    return image, report
+
+
+@dataclass(frozen=True)
+class Annotations:
+    """Per-image edits. Positions are fractions of the available travel on each axis."""
+    bar: tuple[float, float] | None = None
+    caption: str = ''
+    caption_pos: tuple[float, float] | None = None
+
+
+@dataclass(frozen=True)
+class Layer:
+    name: str
+    bitmap: Image.Image
+    xy: tuple[int, int]
+
+    @property
+    def box(self):
+        x, y = self.xy
+        return x, y, x + self.bitmap.width, y + self.bitmap.height
+
+    def fraction(self, size, x, y):
+        return tuple(min(1., max(0., coord / max(1, total - span)))
+                     for coord, total, span in zip((x, y), size, self.bitmap.size))
+
+    def moved(self, size, position):
+        xy = tuple(round(min(1., max(0., coord)) * (total - span))
+                   for coord, total, span in zip(position, size, self.bitmap.size))
+        return Layer(self.name, self.bitmap, xy)
+
+
+def caption_bitmap(text, image_size, settings):
+    if len(text) > 120 or '\n' in text or '\r' in text:
+        raise ValueError('图注限一行，最多 120 个字符')
+    size = max(10, round(image_size[1] * settings.font_ratio))
+    sw = max(1, round(image_size[1] / 500)) if settings.outline else 0
+    fill = 'white' if settings.color == '白色' else 'black'
+    stroke = 'black' if fill == 'white' else 'white'
+    try:
+        f = ImageFont.truetype('C:/Windows/Fonts/msyhbd.ttc', size)
+    except OSError:
+        f = font(size)
+    left, top, right, bottom = f.getbbox(text, stroke_width=sw)
+    width, height = right - left, bottom - top
+    if not 0 < width <= image_size[0] or not 0 < height <= image_size[1]:
+        raise ValueError('图注放不下，请缩短图注或减小字号')
+    bitmap = Image.new('RGBA', (width, height))
+    ImageDraw.Draw(bitmap).text((-left, -top), text, font=f, fill=fill,
+                                stroke_width=sw, stroke_fill=stroke)
+    return bitmap
+
+
+def make_layers(image, report, analysis, settings, manual_scale=None, marks=None):
+    """Build the same transparent text/scale bitmaps for display, copy and export."""
+    marks = marks or Annotations()
+    layers = {}
+    scale = report['nm_per_pixel_output']
+    margin = max(6, round(min(image.size) * settings.margin_ratio))
+    fill = 'white' if settings.color == '白色' else 'black'
+    stroke = 'black' if fill == 'white' else 'white'
+    sw = max(1, round(image.height / 500)) if settings.outline else 0
+    size = max(10, round(image.height * settings.font_ratio))
     if settings.add_bar:
         if not scale:
             raise ValueError('没有可靠尺度，无法添加标尺。请先校准，或关闭添加标尺。')
         if analysis.requires_confirmation and manual_scale is None:
-            raise ValueError('自动尺度需要核对：请检查像素尺寸后点击「应用到当前图像」。')
+            raise ValueError('自动尺度需要核对，请检查「标注」中的像素尺寸后点击「应用」。')
         if not .01 <= settings.auto_bar_min_ratio <= .5:
             raise ValueError('自动标尺最小长度比例应在 0.01–0.5 之间')
         nm = settings.bar_nm or nice_length(image.width * scale * settings.auto_bar_min_ratio, round_up=True)
         pixels = round(nm / scale)
         if pixels < 3 or pixels > image.width * .8:
             raise ValueError('标尺太长或太短，请修改标尺长度或裁剪范围')
-        draw = ImageDraw.Draw(image)
-        margin = max(6, round(min(image.size) * settings.margin_ratio))
         thick = max(2, round(image.height * settings.thickness_ratio))
-        f = font(max(10, round(image.height * settings.font_ratio)))
+        f = font(size)
         label = format_length(nm)
-        bounds = draw.textbbox((0, 0), label, font=f)
+        bounds = f.getbbox(label)
         tw, th = bounds[2] - bounds[0], bounds[3] - bounds[1]
         group_w = max(pixels, tw)
         gap = max(4, thick)
         group_h = th + gap + thick
-        if group_w + 2 * margin > image.width or group_h + 2 * margin > image.height:
+        if group_w + 2 * max(margin, sw) > image.width or group_h + 2 * max(margin, sw) > image.height:
             raise ValueError('标尺文字放不下，请缩小字体或边距')
         gx = margin if '左' in settings.corner else image.width - margin - group_w
         gy = image.height - margin - group_h if '下' in settings.corner else margin
-        bx = gx + (group_w - pixels) // 2
-        by = gy + th + gap
-        fill = 'white' if settings.color == '白色' else 'black'
-        stroke = 'black' if fill == 'white' else 'white'
-        sw = max(1, round(image.height / 500)) if settings.outline else 0
+        bitmap = Image.new('RGBA', (group_w + sw*2, group_h + sw*2))
+        draw = ImageDraw.Draw(bitmap)
+        bx = sw + (group_w - pixels) // 2
+        by = sw + th + gap
         if sw:
             draw.rectangle((bx-sw, by-sw, bx+pixels-1+sw, by+thick-1+sw), fill=stroke)
         draw.rectangle((bx, by, bx + pixels - 1, by + thick - 1), fill=fill)
-        draw.text((gx + (group_w-tw)//2 - bounds[0], gy-bounds[1]), label, font=f, fill=fill,
+        draw.text((sw + (group_w-tw)//2 - bounds[0], sw-bounds[1]), label, font=f, fill=fill,
                   stroke_width=sw, stroke_fill=stroke)
+        bar = Layer('bar', bitmap, (gx - sw, gy - sw))
+        layers['bar'] = bar.moved(image.size, marks.bar) if marks.bar is not None else bar
         report.update(bar_nm=nm, bar_pixels=pixels, bar_label=label,
                       bar_rounding_error_percent=100 * (pixels * scale / nm - 1))
-    return image, report
+    text = marks.caption.strip()
+    if text:
+        bitmap = caption_bitmap(text, image.size, settings)
+        xy = (min(margin, image.width - bitmap.width), min(margin, image.height - bitmap.height))
+        if settings.add_bar and marks.caption_pos is None:
+            x, y, r, b = layers['bar'].box
+            if x < xy[0]+bitmap.width and y < xy[1]+bitmap.height:
+                xy = (xy[0], min(image.height-bitmap.height, b + max(4, margin//2)))
+        caption = Layer('caption', bitmap, xy)
+        layers['caption'] = caption.moved(image.size, marks.caption_pos) if marks.caption_pos is not None else caption
+    report['annotations'] = asdict(marks)
+    report['annotation_boxes'] = {name: layer.box for name, layer in layers.items()}
+    return layers
+
+
+def compose(image, layers):
+    if not layers:
+        return image
+    result = image.copy()
+    for layer in layers.values():
+        result.paste(layer.bitmap, layer.xy, layer.bitmap)
+    return result
+
+
+def render(analysis, settings, custom=None, manual_scale=None, marks=None):
+    base, report = prepare_image(analysis, settings, custom, manual_scale)
+    layers = make_layers(base, report, analysis, settings, manual_scale, marks)
+    return compose(base, layers), report
 
 
 def unique_path(folder, stem, suffix):
@@ -391,8 +481,8 @@ def unique_path(folder, stem, suffix):
     return path
 
 
-def export_image(analysis, settings, folder, custom=None, manual_scale=None):
-    image, report = render(analysis, settings, custom, manual_scale)
+def export_image(analysis, settings, folder, custom=None, manual_scale=None, marks=None):
+    image, report = render(analysis, settings, custom, manual_scale, marks)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     suffix = '.tif' if settings.output_format == 'TIFF' else '.png'
